@@ -1,13 +1,15 @@
+import json
 import unittest
 import asyncio
 from unittest.mock import patch, MagicMock
 
-from app.models.ai_request import RequestStatus, UsageSource
-from app.services.chat import process_chat_stream
+from app.models.ai_request import AIRequestLog, RequestStatus, UsageSource
+from app.models.ledger import LedgerTransaction, TransactionType
+from app.services.chat import build_server_timing_header, process_chat_stream
 from app.models.conversation import Conversation
 from app.models.user import User
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from app.db.database import Base
 
@@ -54,7 +56,6 @@ class TestProcessChatStream(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output, ["Hello ", "world"])
         
         # Check AIRequestLog status
-        from app.models.ai_request import AIRequestLog
         log = self.db.query(AIRequestLog).filter_by(client_request_id="client_req_1").first()
         self.assertEqual(log.status, RequestStatus.COMPLETED)
         self.assertEqual(log.provider_request_id, "req-1")
@@ -78,7 +79,6 @@ class TestProcessChatStream(unittest.IsolatedAsyncioTestCase):
             async for chunk in gen:
                 pass
                 
-        from app.models.ai_request import AIRequestLog
         log = self.db.query(AIRequestLog).filter_by(client_request_id="client_req_2").first()
         self.assertEqual(log.status, RequestStatus.FAILED)
         
@@ -101,7 +101,6 @@ class TestProcessChatStream(unittest.IsolatedAsyncioTestCase):
             async for chunk in gen:
                 pass
                 
-        from app.models.ai_request import AIRequestLog
         log = self.db.query(AIRequestLog).filter_by(client_request_id="client_req_3").first()
         self.assertEqual(log.status, RequestStatus.PARTIAL)
         self.assertIsNone(log.provider_request_id)
@@ -173,6 +172,206 @@ class TestProcessChatStream(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(sent_contents, expected_contents)
         self.assertLess(len(expected_ctx["bounded_history"]), len(raw_prior))
+
+    @patch("app.services.title_generator.dispatch_background_title")
+    @patch("app.services.chat.structured_chat_stream")
+    async def test_stage_1a_stream_timing_log_privacy_and_server_timing_header(self, mock_stream, mock_title):
+        secret_prompt = "STREAM_SECRET_USER_PROMPT_888"
+        secret_reply_chunk = "STREAM_SECRET_ASSISTANT_CHUNK_777"
+
+        async def _gen():
+            yield {"type": "metadata", "provider_request_id": "req-stream-timing-1"}
+            yield {"type": "content", "content": secret_reply_chunk}
+            yield {
+                "type": "usage",
+                "provider_request_id": "req-stream-timing-1",
+                "prompt_tokens": 16,
+                "completion_tokens": 6,
+                "cached_tokens": 0,
+            }
+
+        mock_stream.return_value = _gen()
+        pre_stream_timing: dict = {}
+
+        with self.assertLogs("app.services.chat", level="INFO") as captured_logs:
+            gen = await process_chat_stream(
+                self.db,
+                self.user.id,
+                self.conv.id,
+                secret_prompt,
+                "stream_timing_req_1",
+                timing_out=pre_stream_timing,
+            )
+
+            # Pre-stream Server-Timing header is built before sse_generator yields chunks
+            pre_stream_header = build_server_timing_header(pre_stream_timing)
+            for metric_prefix in (
+                "setup;dur=",
+                "user_msg;dur=",
+                "history_db;dur=",
+                "tokenize;dur=",
+                "context;dur=",
+                "reserve;dur=",
+                "pre_stream_total;dur=",
+            ):
+                self.assertIn(metric_prefix, pre_stream_header)
+
+            chunks = [c async for c in gen]
+            self.assertEqual(chunks, [secret_reply_chunk])
+
+        raw_logs = "\n".join(captured_logs.output)
+        self.assertNotIn(secret_prompt, raw_logs)
+        self.assertNotIn(secret_reply_chunk, raw_logs)
+
+        payload = json.loads(captured_logs.records[-1].getMessage().split("chat_timing ", 1)[1])
+        self.assertEqual(payload["event"], "chat_timing")
+        self.assertEqual(payload["endpoint"], "/chat/stream")
+        self.assertEqual(payload["client_request_id"], "stream_timing_req_1")
+        self.assertEqual(payload["conversation_id"], self.conv.id)
+        self.assertEqual(payload["user_id"], self.user.id)
+        self.assertEqual(payload["status"], "COMPLETED")
+        self.assertIsNone(payload["error_category"])
+
+        for key in (
+            "auth_setup_ms",
+            "user_message_save_ms",
+            "history_db_ms",
+            "tokenization_ms",
+            "context_load_ms",
+            "credit_reservation_ms",
+            "openai_request_start_ms",
+            "provider_first_chunk_ms",
+            "provider_metadata_persist_ms",
+            "first_text_chunk_yield_ms",
+            "provider_stream_completion_ms",
+            "assistant_message_save_ms",
+            "credit_settlement_ms",
+            "settlement_total_ms",
+            "total_request_ms",
+        ):
+            self.assertIsInstance(payload[key], (int, float), f"{key} should be numeric")
+            self.assertGreaterEqual(payload[key], 0.0)
+
+    @patch("app.services.title_generator.dispatch_background_title")
+    @patch("app.services.chat.structured_chat_stream")
+    async def test_stage_1b_and_1c_eliminates_pre_first_text_db_roundtrips(self, mock_stream, mock_title):
+        async def _gen():
+            yield {"type": "metadata", "provider_request_id": "req-meta-only-1c"}
+            yield {"type": "content", "content": "First token"}
+            yield {"type": "content", "content": " second token"}
+            # Usage chunk without provider_request_id to verify metadata fallback persistence
+            yield {"type": "usage", "prompt_tokens": 14, "completion_tokens": 5, "cached_tokens": 0}
+
+        mock_stream.return_value = _gen()
+
+        events_log: list[str] = []
+
+        def _on_sql(conn, cursor, statement, parameters, context, executemany):
+            events_log.append("SQL: " + " ".join(statement.strip().split()))
+
+        def _on_commit(conn):
+            events_log.append("COMMIT")
+
+        event.listen(engine, "before_cursor_execute", _on_sql)
+        event.listen(engine, "commit", _on_commit)
+        try:
+            gen = await process_chat_stream(
+                self.db,
+                self.user.id,
+                self.conv.id,
+                "Optimize latency",
+                "req_1b_1c_stream",
+            )
+
+            # Stage 1B check: no SELECT on ai_request_logs between user message INSERT and wallet SELECT
+            user_insert_idx = next(
+                i for i, e in enumerate(events_log) if e.startswith("SQL: INSERT INTO messages")
+            )
+            wallet_select_idx = next(
+                i for i, e in enumerate(events_log)
+                if i > user_insert_idx and "FROM wallets" in e
+            )
+            between_save_and_reserve = events_log[user_insert_idx:wallet_select_idx]
+            self.assertEqual(
+                [e for e in between_save_and_reserve if "FROM ai_request_logs" in e],
+                [],
+            )
+
+            # Stage 1C check: zero SQL queries or COMMITs between generator creation and first text chunk
+            events_before_iter = len(events_log)
+            first_chunk = await gen.__anext__()
+            self.assertEqual(first_chunk, "First token")
+            events_during_first_chunk = events_log[events_before_iter:]
+            self.assertEqual(
+                events_during_first_chunk,
+                [],
+                f"Expected zero DB operations between metadata chunk and first text chunk, got: {events_during_first_chunk}",
+            )
+
+            remaining = [c async for c in gen]
+            self.assertEqual(remaining, [" second token"])
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_sql)
+            event.remove(engine, "commit", _on_commit)
+
+        # Verify metadata provider_request_id was persisted during final settlement
+        log = self.db.query(AIRequestLog).filter_by(client_request_id="req_1b_1c_stream").first()
+        self.assertIsNotNone(log)
+        self.assertEqual(log.status, RequestStatus.COMPLETED)
+        self.assertEqual(log.provider_request_id, "req-meta-only-1c")
+        self.assertEqual(log.prompt_tokens, 14)
+        self.assertEqual(log.completion_tokens, 5)
+
+    @patch("app.services.title_generator.dispatch_background_title")
+    @patch("app.services.chat.structured_chat_stream")
+    async def test_stage_1c_metadata_preserved_on_disconnect_and_provider_error(self, mock_stream, mock_title):
+        # 1. Client disconnect after metadata + partial text (no usage chunk)
+        async def _disconnect_gen():
+            yield {"type": "metadata", "provider_request_id": "req-meta-disconnect-99"}
+            yield {"type": "content", "content": "Partial answer before disconnect"}
+            raise GeneratorExit()
+
+        mock_stream.return_value = _disconnect_gen()
+        gen_disc = await process_chat_stream(
+            self.db, self.user.id, self.conv.id, "Disconnect test", "req_meta_disc"
+        )
+        with self.assertRaises(GeneratorExit):
+            async for _ in gen_disc:
+                pass
+
+        disc_log = self.db.query(AIRequestLog).filter_by(client_request_id="req_meta_disc").first()
+        self.assertIsNotNone(disc_log)
+        self.assertEqual(disc_log.status, RequestStatus.PARTIAL)
+        self.assertEqual(disc_log.provider_request_id, "req-meta-disconnect-99")
+        self.assertIsNone(disc_log.usage_source)
+        self.db.refresh(self.wallet)
+        self.assertEqual(self.wallet.reserved_balance, 0)
+
+        # 2. Provider exception mid-stream after metadata chunk (no usage chunk)
+        async def _error_gen():
+            yield {"type": "metadata", "provider_request_id": "req-meta-error-88"}
+            yield {"type": "content", "content": "Partial before crash"}
+            raise RuntimeError("Stream connection reset by peer")
+
+        mock_stream.return_value = _error_gen()
+        balance_before_err = self.wallet.available_credits
+        gen_err = await process_chat_stream(
+            self.db, self.user.id, self.conv.id, "Error test", "req_meta_err"
+        )
+        with self.assertRaises(RuntimeError):
+            async for _ in gen_err:
+                pass
+
+        err_log = self.db.query(AIRequestLog).filter_by(client_request_id="req_meta_err").first()
+        self.assertIsNotNone(err_log)
+        self.assertEqual(err_log.status, RequestStatus.FAILED)
+        self.assertEqual(err_log.provider_request_id, "req-meta-error-88")
+        self.db.refresh(self.wallet)
+        self.assertEqual(self.wallet.reserved_balance, 0)
+        self.assertEqual(self.wallet.available_credits, balance_before_err)
+        err_txs = self.db.query(LedgerTransaction).filter_by(reference_id=str(err_log.id)).all()
+        self.assertNotIn(TransactionType.CHARGE, [t.transaction_type for t in err_txs])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,10 @@
+import json
 import unittest
 import asyncio
 from unittest.mock import patch
 
 from app.models.ai_request import RequestStatus, UsageSource, AIRequestLog
-from app.services.chat import process_chat
+from app.services.chat import build_server_timing_header, process_chat
 from app.models.conversation import Conversation
 from app.models.user import User
 from app.models.wallet import Wallet
@@ -11,7 +12,7 @@ from app.models.ledger import LedgerTransaction, TransactionType
 from app.services.credit_manager import InsufficientCreditsError
 from app.services.ai_request import DuplicateRequestError
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from app.db.database import Base
 
@@ -265,6 +266,152 @@ class TestProcessChat(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(sent_contents, expected_contents)
         self.assertLess(len(expected_ctx["bounded_history"]), len(raw_prior))
+
+    @patch("app.services.title_generator.dispatch_background_title")
+    @patch("app.services.chat.structured_chat")
+    async def test_stage_1a_sync_timing_instrumentation_and_privacy(self, mock_chat, mock_title):
+        secret_user_prompt = "PRIVATE_USER_MESSAGE_DO_NOT_LOG_98765"
+        secret_assistant_reply = "PRIVATE_ASSISTANT_REPLY_DO_NOT_LOG_54321"
+        mock_chat.return_value = (
+            secret_assistant_reply,
+            {
+                "provider_request_id": "req-timing-sync-1",
+                "prompt_tokens": 18,
+                "completion_tokens": 9,
+                "cached_tokens": 0,
+            },
+        )
+
+        timing_out: dict = {}
+        with self.assertLogs("app.services.chat", level="INFO") as captured_logs:
+            await process_chat(
+                db=self.db,
+                user_id=self.user.id,
+                conversation_id=self.conv.id,
+                user_message=secret_user_prompt,
+                client_request_id="req_timing_sync_ok",
+                timing_out=timing_out,
+            )
+
+        raw_log_text = "\n".join(captured_logs.output)
+        self.assertNotIn(secret_user_prompt, raw_log_text)
+        self.assertNotIn(secret_assistant_reply, raw_log_text)
+
+        payload_str = captured_logs.records[-1].getMessage().split("chat_timing ", 1)[1]
+        payload = json.loads(payload_str)
+        self.assertEqual(payload["event"], "chat_timing")
+        self.assertEqual(payload["endpoint"], "/chat")
+        self.assertEqual(payload["client_request_id"], "req_timing_sync_ok")
+        self.assertEqual(payload["conversation_id"], self.conv.id)
+        self.assertEqual(payload["user_id"], self.user.id)
+        self.assertEqual(payload["status"], "COMPLETED")
+        self.assertIsNone(payload["error_category"])
+        self.assertIsNotNone(payload["ai_request_id"])
+
+        for key in (
+            "auth_setup_ms",
+            "user_message_save_ms",
+            "history_db_ms",
+            "tokenization_ms",
+            "context_load_ms",
+            "credit_reservation_ms",
+            "openai_request_start_ms",
+            "provider_first_chunk_ms",
+            "provider_stream_completion_ms",
+            "assistant_message_save_ms",
+            "credit_settlement_ms",
+            "settlement_total_ms",
+            "total_request_ms",
+        ):
+            self.assertIsInstance(payload[key], (int, float), f"{key} should be numeric")
+            self.assertGreaterEqual(payload[key], 0.0)
+
+        header = build_server_timing_header(timing_out)
+        for expected_metric in (
+            "setup;dur=",
+            "user_msg;dur=",
+            "history_db;dur=",
+            "tokenize;dur=",
+            "context;dur=",
+            "reserve;dur=",
+            "pre_stream_total;dur=",
+            "provider;dur=",
+            "assistant_msg;dur=",
+            "settle;dur=",
+            "total;dur=",
+        ):
+            self.assertIn(expected_metric, header)
+
+        # Verify safe error category on provider failure without leaking exception message or prompt
+        mock_chat.side_effect = RuntimeError("Upstream secret token sk-secret-999 failed")
+        with self.assertLogs("app.services.chat", level="INFO") as error_logs:
+            with self.assertRaises(RuntimeError):
+                await process_chat(
+                    db=self.db,
+                    user_id=self.user.id,
+                    conversation_id=self.conv.id,
+                    user_message=secret_user_prompt,
+                    client_request_id="req_timing_sync_fail",
+                )
+
+        err_log_text = "\n".join(error_logs.output)
+        self.assertNotIn(secret_user_prompt, err_log_text)
+        self.assertNotIn("sk-secret-999", err_log_text)
+        err_payload = json.loads(error_logs.records[-1].getMessage().split("chat_timing ", 1)[1])
+        self.assertEqual(err_payload["status"], "FAILED")
+        self.assertEqual(err_payload["error_category"], "RuntimeError")
+
+    @patch("app.services.title_generator.dispatch_background_title")
+    @patch("app.services.chat.structured_chat")
+    async def test_stage_1b_no_lazy_load_select_after_user_message_commit(self, mock_chat, mock_title):
+        mock_chat.return_value = (
+            "Stage 1B reply",
+            {
+                "provider_request_id": "req-1b-sync",
+                "prompt_tokens": 12,
+                "completion_tokens": 4,
+                "cached_tokens": 0,
+            },
+        )
+
+        executed_sql: list[str] = []
+
+        def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(" ".join(statement.strip().split()))
+
+        event.listen(engine, "before_cursor_execute", _capture_sql)
+        try:
+            await process_chat(
+                db=self.db,
+                user_id=self.user.id,
+                conversation_id=self.conv.id,
+                user_message="Check lazy load elimination",
+                client_request_id="req_stage_1b_sync",
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", _capture_sql)
+
+        # Locate the user message INSERT and the wallet reservation SELECT
+        user_msg_insert_idx = next(
+            i for i, s in enumerate(executed_sql) if s.startswith("INSERT INTO messages")
+        )
+        wallet_select_idx = next(
+            i for i, s in enumerate(executed_sql)
+            if i > user_msg_insert_idx and "FROM wallets" in s
+        )
+        between_user_msg_and_reserve = executed_sql[user_msg_insert_idx:wallet_select_idx]
+        ai_req_selects = [s for s in between_user_msg_and_reserve if "FROM ai_request_logs" in s]
+        self.assertEqual(
+            ai_req_selects,
+            [],
+            f"Expected zero lazy-load SELECTs on ai_request_logs between user message save and reserve_credits, got: {ai_req_selects}",
+        )
+
+        log = self.db.query(AIRequestLog).filter_by(client_request_id="req_stage_1b_sync").first()
+        self.assertIsNotNone(log)
+        self.assertEqual(log.status, RequestStatus.COMPLETED)
+        txs = self.db.query(LedgerTransaction).filter_by(reference_id=str(log.id)).all()
+        self.assertEqual(len(txs), 3)
 
 
 if __name__ == "__main__":
